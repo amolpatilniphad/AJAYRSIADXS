@@ -8,17 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 app = Flask(__name__)
 CORS(app)
 
-# --- 100% ORIGINAL INDICATOR FUNCTIONS ---
-def calc_ema_array(prices, days):
-    if len(prices) < days: return [sum(prices)/len(prices)] * len(prices)
-    ema = sum(prices[:days]) / days
-    emas = [ema] * days
-    multiplier = 2 / (days + 1)
-    for p in prices[days:]:
-        ema = (p - ema) * multiplier + ema
-        emas.append(ema)
-    return emas
-
+# --- RSI + ADX INDICATOR FUNCTIONS ---
 def calc_rsi(prices, periods=14):
     if len(prices) < periods + 1: return 50
     gains = [max(0, prices[i] - prices[i-1]) for i in range(1, periods + 1)]
@@ -33,15 +23,72 @@ def calc_rsi(prices, periods=14):
     rs = avg_gain / avg_loss
     return 100 - (100 / (1 + rs))
 
-# --- UNIVERSE SELECTION LOGIC (100% AUTOMATIC LIVE FETCHING) ---
+def calc_sma(values, period=44):
+    if len(values) < period:
+        return sum(values) / len(values) if values else 50
+    return sum(values[-period:]) / period
+
+def calc_adx(high, low, close, period=20):
+    if len(close) < period + 1: return 0
+    tr_list, plus_dm_list, minus_dm_list = [], [], []
+    for i in range(1, len(close)):
+        tr = max(high[i] - low[i], abs(high[i] - close[i-1]), abs(low[i] - close[i-1]))
+        tr_list.append(tr)
+        up_move = high[i] - high[i-1]
+        down_move = low[i-1] - low[i]
+        plus_dm = up_move if (up_move > down_move and up_move > 0) else 0
+        minus_dm = down_move if (down_move > up_move and down_move > 0) else 0
+        plus_dm_list.append(plus_dm)
+        minus_dm_list.append(minus_dm)
+    atr = sum(tr_list[:period]) / period
+    plus_dm_smooth = sum(plus_dm_list[:period]) / period
+    minus_dm_smooth = sum(minus_dm_list[:period]) / period
+    for i in range(period, len(tr_list)):
+        atr = (atr * (period - 1) + tr_list[i]) / period
+        plus_dm_smooth = (plus_dm_smooth * (period - 1) + plus_dm_list[i]) / period
+        minus_dm_smooth = (minus_dm_smooth * (period - 1) + minus_dm_list[i]) / period
+    if atr == 0: return 0
+    plus_di = (plus_dm_smooth / atr) * 100
+    minus_di = (minus_dm_smooth / atr) * 100
+    dx = abs(plus_di - minus_di) / (plus_di + minus_di) * 100 if (plus_di + minus_di) != 0 else 0
+    adx_values = [dx] * period
+    return sum(adx_values[-period:]) / period
+
+# --- FETCH WEEKLY/MONTHLY RSI ---
+def fetch_multi_tf_rsi(symbol):
+    result = {"weekly_rsi": None, "weekly_sma44": None, "monthly_rsi": None, "monthly_sma44": None}
+    try:
+        url_w = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1wk&range=5y"
+        res_w = requests.get(url_w, headers={'User-Agent': 'Mozilla/5.0'}, timeout=8)
+        data_w = res_w.json()
+        if "chart" in data_w and data_w["chart"]["result"]:
+            close_w = [p for p in data_w["chart"]["result"][0]["indicators"]["quote"][0].get("close", []) if p is not None]
+            if len(close_w) >= 60:
+                rsi_vals = [calc_rsi(close_w[i-59:i+1], 14) for i in range(59, len(close_w)) if len(close_w[i-59:i+1]) >= 15]
+                result["weekly_rsi"] = round(rsi_vals[-1], 1) if rsi_vals else round(calc_rsi(close_w, 14), 1)
+                result["weekly_sma44"] = round(calc_sma(rsi_vals, 44), 1) if rsi_vals else result["weekly_rsi"]
+    except: pass
+    try:
+        url_m = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1mo&range=10y"
+        res_m = requests.get(url_m, headers={'User-Agent': 'Mozilla/5.0'}, timeout=8)
+        data_m = res_m.json()
+        if "chart" in data_m and data_m["chart"]["result"]:
+            close_m = [p for p in data_m["chart"]["result"][0]["indicators"]["quote"][0].get("close", []) if p is not None]
+            if len(close_m) >= 60:
+                rsi_vals = [calc_rsi(close_m[i-59:i+1], 14) for i in range(59, len(close_m)) if len(close_m[i-59:i+1]) >= 15]
+                result["monthly_rsi"] = round(rsi_vals[-1], 1) if rsi_vals else round(calc_rsi(close_m, 14), 1)
+                result["monthly_sma44"] = round(calc_sma(rsi_vals, 44), 1) if rsi_vals else result["monthly_rsi"]
+    except: pass
+    return result
+
+# --- UNIVERSE SELECTION LOGIC ---
 def download_nifty_list(universe_type):
-    # सर्व इंडेक्स आणि संपूर्ण मार्केटच्या (All Stocks) अधिकृत LIVE लिंक्स
     urls = {
         "Nifty 50": "https://niftyindices.com/IndexConstituent/ind_nifty50list.csv",
         "Nifty 100": "https://niftyindices.com/IndexConstituent/ind_nifty100list.csv",
         "Nifty 200": "https://niftyindices.com/IndexConstituent/ind_nifty200list.csv",
         "Nifty 500": "https://niftyindices.com/IndexConstituent/ind_nifty500list.csv",
-        "All Stocks": "https://archives.nseindia.com/content/equities/EQUITY_L.csv" # 🎯 NSE ची संपूर्ण मार्केटची अधिकृत लाईव्ह लिंक
+        "All Stocks": "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
     }
     
     filename_map = {
@@ -58,11 +105,10 @@ def download_nifty_list(universe_type):
     os.makedirs("data", exist_ok=True)
     file_path = os.path.join("data", filename)
 
-    # 🎯 जर फाईल फोल्डरमध्ये नसेल, तर इंटरनेटवरून ऑटोमॅटिक डाऊनलोड करा
     if not os.path.exists(file_path) and universe_type in urls:
         print(f"⚡ Downloading {universe_type} live list from NSE server...")
         try:
-            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+            headers = {'User-Agent': 'Mozilla/5.0'}
             res = requests.get(urls[universe_type], headers=headers, timeout=10)
             if res.status_code == 200:
                 with open(file_path, 'wb') as f:
@@ -71,31 +117,23 @@ def download_nifty_list(universe_type):
         except Exception as e:
             print(f"❌ Failed to download live data: {e}")
 
-    # फाईल रीड करून स्टॉक लिस्ट तयार करणे
     if os.path.exists(file_path):
         try:
             symbols = []
             with open(file_path, mode='r', encoding='utf-8') as f:
                 reader = csv.DictReader(f)
                 for row in reader:
-                    # NSE च्या 'All Stocks' फाईलमध्ये कॉलमचे नाव 'SYMBOL' असते
                     symbol = row.get('SYMBOL') or row.get('Symbol') or row.get('symbol')
                     if symbol:
                         sym_str = symbol.strip()
-                        # फाईलमधील हेडर किंवा इतर कचरा गाळण्यासाठी सेफ्टी फिल्टर
                         if sym_str and sym_str != "SYMBOL" and not sym_str.startswith("Series"):
                             symbols.append(f"{sym_str}.NS")
-            
-            # 'All Stocks' निवडल्यावर यादी खूप मोठी (१८००+) होते, 
-            # वेगवान स्कॅनिंगसाठी आपण यातील टॉप 999 लिक्विड शेअर्स निवडूया
             if universe_type == "All Stocks":
                 return list(set(symbols))[:999]
-                
             return list(set(symbols))
         except Exception as e:
             print(f"Error reading {filename}: {e}")
 
-   # इंटरनेट किंवा फाईल काहीच नसेल तर सुरक्षित 'Fallback' यादी (Top 50 Stocks)
     return [
         "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS", 
         "SBIN.NS", "BHARTIARTL.NS", "LT.NS", "ITC.NS", "NTPC.NS",
@@ -109,7 +147,7 @@ def download_nifty_list(universe_type):
         "BAJAJ-AUTO.NS", "LTIM.NS", "JIOFIN.NS", "TRENT.NS", "HAL.NS"
     ]
 
-# --- 100% REAL STOCK FETCH & SCAN LOGIC (WITH FIBONACCI) ---
+# --- RSI MULTI-TF + ADX STRATEGY ---
 def fetch_single_stock(symbol, interval, range_val):
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval={interval}&range={range_val}"
     try:
@@ -126,7 +164,7 @@ def fetch_single_stock(symbol, interval, range_val):
         low = [l for l in quote.get("low", []) if l is not None]
         vol = [v for v in quote.get("volume", []) if v is not None]
         
-        if not close or len(close) < 20 or len(vol) < 5: return None
+        if not close or len(close) < 60 or len(vol) < 5: return None
         
         current_price = meta.get("regularMarketPrice") or close[-1]
         prev_close = meta.get("previousClose") or close[-2]
@@ -136,74 +174,68 @@ def fetch_single_stock(symbol, interval, range_val):
         dayHigh = high[-1] if high else current_price
         dayLow = low[-1] if low else current_price
         
-        v = vol[-1]
-        v_len = min(20, len(vol))
-        v_sma20 = sum(vol[-v_len:]) / v_len if v_len > 0 else 1
+        daily_rsi = calc_rsi(close, 14)
+        rsi_values_daily = []
+        for i in range(59, len(close)):
+            segment = close[i-59:i+1]
+            if len(segment) >= 15:
+                rsi_values_daily.append(calc_rsi(segment, 14))
+        daily_sma44 = calc_sma(rsi_values_daily, 44) if rsi_values_daily else daily_rsi
         
-        rsi = calc_rsi(close, 14) 
+        adx = calc_adx(high, low, close, 20)
         
-        emas_20 = calc_ema_array(close, min(20, len(close)))
-        emas_50 = calc_ema_array(close, min(50, len(close)))
-        emas_200 = calc_ema_array(close, min(200, len(close)))
-        ema20, ema50, ema200 = emas_20[-1], emas_50[-1], emas_200[-1]
+        mtf = fetch_multi_tf_rsi(symbol)
+        weekly_rsi = mtf["weekly_rsi"] or daily_rsi
+        weekly_sma44 = mtf["weekly_sma44"] or daily_sma44
+        monthly_rsi = mtf["monthly_rsi"] or daily_rsi
+        monthly_sma44 = mtf["monthly_sma44"] or daily_sma44
         
-        ema12_array = calc_ema_array(close, min(12, len(close)))
-        ema26_array = calc_ema_array(close, min(26, len(close)))
-        macd_line_array = [e12 - e26 for e12, e26 in zip(ema12_array, ema26_array)]
-        signal_line_array = calc_ema_array(macd_line_array, min(9, len(macd_line_array)))
+        signal = "NO_SIGNAL"
+        position_size = 0
         
-        macd_line, signal_line = macd_line_array[-1], signal_line_array[-1]
-        histogram = macd_line - signal_line
-        prev_histogram = macd_line_array[-2] - signal_line_array[-2] if len(macd_line_array) > 1 else histogram
+        monthly_bullish = monthly_rsi > monthly_sma44
+        weekly_bullish = weekly_rsi > weekly_sma44
         
-        # Fibonacci Retracement Logic
-        recent_high = max(high[-120:]) if len(high) >= 120 else max(high)
-        recent_low = min(low[-120:]) if len(low) >= 120 else min(low)
-        diff = recent_high - recent_low
+        if monthly_bullish and weekly_bullish:
+            if daily_rsi > daily_sma44 and daily_rsi > 50 and adx > 25:
+                signal = "STRONG_BUY"
+                position_size = 100
+            elif (daily_sma44 - daily_rsi >= 0.5 and daily_sma44 - daily_rsi <= 1.0 
+                  and daily_rsi < daily_sma44 and adx > 20):
+                signal = "EARLY_BUY"
+                position_size = 60
         
-        fib_38 = recent_high - (0.382 * diff)
-        fib_50 = recent_high - (0.500 * diff)
-        fib_61 = recent_high - (0.618 * diff)
-        
-        fib_status = "No Support"
-        if abs(current_price - fib_38)/fib_38 < 0.02: fib_status = "Near 38.2% Support"
-        elif abs(current_price - fib_50)/fib_50 < 0.02: fib_status = "Near 50% Support"
-        elif abs(current_price - fib_61)/fib_61 < 0.02: fib_status = "Near 61.8% Support"
-
-        is_early_macd_cross = (macd_line < 0) and (histogram > 0) and (prev_histogram <= 0)
-        is_rsi_bouncing = (30 <= rsi <= 50) and (current_price > prev_close)
-
-        score = 0
-        if current_price > ema200: score += 15
-        if current_price > ema20: score += 10
-        if ema20 > ema50: score += 10
-        if 50 <= rsi <= 75: score += 10
-        if macd_line > 0: score += 5 
-        if histogram > 0: score += 10 
-        if histogram > 0 and histogram > prev_histogram: score += 10 
-        if v > v_sma20: score += 15
-        if is_early_macd_cross: score += 20
-        if is_rsi_bouncing: score += 10
-        if fib_status != "No Support": score += 10
-
-        if is_early_macd_cross and score >= 45: signal = "EARLY_BUY" 
-        elif score >= 80: signal = "STRONG_BUY"
-        elif score >= 60: signal = "BUY"
-        elif score <= 40: signal = "SELL"
-        else: signal = "NEUTRAL"
+        stop_loss = None
+        target_1 = None
+        target_2 = None
+        if position_size > 0:
+            sl_period = 14 if position_size == 100 else 10
+            sl_low = min(low[-sl_period:]) if len(low) >= sl_period else min(low)
+            stop_loss = round(sl_low, 2)
+            risk = current_price - stop_loss
+            if risk > 0:
+                target_1 = round(current_price + (1.5 * risk), 2)
+                target_2 = round(current_price + (2.5 * risk), 2)
         
         return {
-            "symbol": symbol, 
-            "price": round(current_price, 2), 
+            "symbol": symbol,
+            "price": round(current_price, 2),
             "change": round(pct_change, 2),
-            "rupee_change": round(rupee_change, 2), 
-            "rsi": round(rsi, 1), 
-            "score": min(100, int(score)), 
-            "signal": signal, 
-            "vol_status": "STRONG" if v > v_sma20 else "WEAK",
-            "dayHigh": round(dayHigh, 2), 
-            "dayLow": round(dayLow, 2),
-            "fib_status": fib_status
+            "rupee_change": round(rupee_change, 2),
+            "daily_rsi": round(daily_rsi, 1),
+            "daily_sma44": round(daily_sma44, 1),
+            "weekly_rsi": round(weekly_rsi, 1),
+            "weekly_sma44": round(weekly_sma44, 1),
+            "monthly_rsi": round(monthly_rsi, 1),
+            "monthly_sma44": round(monthly_sma44, 1),
+            "adx": round(adx, 1),
+            "signal": signal,
+            "position_size": position_size,
+            "stop_loss": stop_loss,
+            "target_1": target_1,
+            "target_2": target_2,
+            "dayHigh": round(dayHigh, 2),
+            "dayLow": round(dayLow, 2)
         }
     except Exception as e:
         return None
